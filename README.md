@@ -29,7 +29,7 @@ It now starts hidden with Windows and shows up when you're in War Thunder. Set t
 
 ### Better translations (optional)
 
-Without a key it uses Google Translate. An AI model understands slang, typos and Russian typed in Latin letters much better. Get a key from [Groq](https://console.groq.com/keys) (fastest) or [Google Gemini](https://aistudio.google.com/apikey), save it, and restart the translator:
+Without a key it uses Google Translate. An AI model understands slang, typos and Russian typed in Latin letters much better. Get a key from [Groq](https://console.groq.com/keys) (fastest, highly recommend this over Gemini) or [Google Gemini](https://aistudio.google.com/apikey), save it, and restart the translator:
 
 ```
 setx GROQ_API_KEY "your key"
