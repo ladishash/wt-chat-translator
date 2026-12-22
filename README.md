@@ -1,0 +1,76 @@
+# WT Chat Translator
+
+A small overlay for Windows that translates the **War Thunder** chat while you play, and translates your replies back. It's one Python file with nothing extra to install.
+
+> Not affiliated with or endorsed by Gaijin Entertainment. The overlay only reads the chat from the local web page the game itself runs on your PC (`127.0.0.1:8111`). It doesn't touch the game's files or memory, and it never sends key presses to the game.
+
+![While you play: the last few messages, each with a flag, the player's name and the translation](docs/playing.png)
+
+![The open panel: the whole chat with the original texts, and a box to type a reply](docs/panel.png)
+
+The screenshots show sample chat over a drawn background.
+
+## Install
+
+You need Windows 10 or 11 and [Python](https://www.python.org/downloads/) 3.9 or newer.
+
+1. Download `wt-chat-translator-<version>.zip` from the [latest release](https://github.com/ladishash/wt-chat-translator/releases/latest) and unzip it to a folder you'll keep.
+2. Open a terminal in that folder and run:
+
+   ```
+   python wt_chat_translator.py --install
+   ```
+
+It now starts hidden with Windows and shows up when you're in War Thunder. Set the game to borderless or windowed mode, because overlays can't be drawn over exclusive fullscreen.
+
+- **Try it without installing:** `python wt_chat_translator.py`
+- **Translate into another language than English:** add its code, for example `python wt_chat_translator.py --install id`
+- **Uninstall:** run `python wt_chat_translator.py --uninstall`, choose "Quit translator" in its menu, then delete the folder.
+
+### Better translations (optional)
+
+Without a key it uses Google Translate. An AI model understands slang, typos and Russian typed in Latin letters much better. Get a key from [Groq](https://console.groq.com/keys) (fastest) or [Google Gemini](https://aistudio.google.com/apikey), save it, and restart the translator:
+
+```
+setx GROQ_API_KEY "your key"
+setx GEMINI_API_KEY "your key"
+```
+
+One of the two is enough. Pick the model in the menu under "Translator".
+
+## Use
+
+While you play you only see the last few messages. Clicks go through to the game, and the chat disappears when it goes quiet.
+
+| Key | What it does |
+|---|---|
+| Ctrl+Shift+R | Opens the full panel with the reply box |
+| Ctrl+Shift+T | Hides the chat, or brings back the last messages |
+| Enter | Translates your reply, copies it and returns you to the game |
+| Esc | Closes the panel |
+
+To send the reply, paste it into the game chat: Enter, Ctrl+V, Enter.
+
+In the panel:
+
+- **Reply in someone's language:** click their message. The flag next to the reply box shows the language your reply will be in.
+- **More:** right-click a message to copy it, mute the player or mark it as a radio message.
+- **Settings:** the "⋯" button has the translator, opacity, text size and when to hide.
+- **Move and resize:** drag the chat or the bottom-right corner. Ctrl+mouse wheel changes the text size.
+
+Once installed, the two hotkeys only work while you're in the game, so your browser keeps them the rest of the time. You can change them in `settings.json` (`hotkey_reply` and `hotkey_toggle`), then restart the translator.
+
+## Privacy
+
+Chat messages that need translating, and the replies you type, are sent to the translator you use: Groq, Google Gemini or Google Translate. Radio messages, muted players and (when you translate into English) messages that are clearly English stay on your PC. The only other connection is to the game on your own PC.
+
+The app saves its files next to the script: `settings.json`, `radio_phrases.txt` (radio messages you marked), `english_learned.txt` (words it learned are English, so they aren't sent again) and `crash.log`.
+
+## Known limits
+
+- Radio messages are recognized by their English text, so with the game in another language some may show up as chat. Right-click one and choose "Mark as radio".
+- It can't paste into the game for you. Sending key presses to the game could be mistaken for cheating.
+
+## License
+
+[MIT](LICENSE)

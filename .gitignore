@@ -1,0 +1,9 @@
+# Personal data the app saves next to the script
+settings.json
+settings.json.new
+radio_phrases.txt
+english_learned.txt
+crash.log
+
+__pycache__/
+*.zip
