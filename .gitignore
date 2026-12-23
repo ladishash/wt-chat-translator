@@ -4,6 +4,8 @@ settings.json.new
 radio_phrases.txt
 english_learned.txt
 crash.log
+wt_chat_translator.py.old
+wt_chat_translator.py.new
 
 __pycache__/
 *.zip

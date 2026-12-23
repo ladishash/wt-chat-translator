@@ -23,12 +23,21 @@ shows which language you'll reply in). Drag the chat to move it, drag the corner
 it, Ctrl+mouse wheel changes the text size, and Up/Down in the reply box brings back earlier
 replies. Right-click a message to copy it, mute the player, or "Mark as radio" to teach it a
 radio phrase it missed (saved in radio_phrases.txt next to this script).
+
+The icon next to the clock (maybe under the ^ arrow) has the settings, updates and Quit, also
+while the game is closed.
 """
+import base64
+import csv
 import ctypes
+import hashlib
+import io
 import json
 import os
 import queue
 import re
+import shutil
+import struct
 import subprocess
 import sys
 import threading
@@ -36,9 +45,13 @@ import time
 import tkinter as tk
 import urllib.parse
 import urllib.request
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from ctypes import wintypes
 from tkinter import font as tkfont
+
+VERSION = "1.1.0"
+REPO = "ladishash/wt-chat-translator"  # where updates come from
 
 # 127.0.0.1, not "localhost": Windows tries localhost over IPv6 first, the game only
 # listens on IPv4, and that made every check take 2 seconds.
@@ -137,7 +150,8 @@ RADIO_PATTERNS = [
 ]
 RADIO_RE = re.compile(r"^(?:" + "|".join(RADIO_PATTERNS) + r")$", re.IGNORECASE)
 
-# The rest of the game's own radio list ("voice_message_..." in lang.vromfs.bin, checked 2026-12-23).
+# The rest of the game's own radio list ("voice_message_..." in lang.vromfs.bin, checked 2026-12-23),
+# for when it can't be read from the game itself (see GameList).
 # Matched with the game's exact capitals, so "behind you!" typed by a player stays chat.
 TARGET_NAME = r"(?: [^\s!]+){1,6}!"  # vehicle names run up to 5 words
 OFFICIAL_RE = re.compile(r"^(?:" + "|".join([
@@ -154,6 +168,12 @@ OFFICIAL_RE = re.compile(r"^(?:" + "|".join([
     r"(I'm attacking|Assaulting|Starting combat with|Engaging with|Eliminate|Someone, attack)" + TARGET_NAME,
     r"(Attack|Destroy) my target!",
 ]) + r")$")
+
+
+def tidy(text):
+    """The phrase itself: without [grid] tags and trailing timers, and with normal spaces."""
+    t = re.sub(r"\s+", " ", re.sub(r"\[[^\]]*\]", " ", text)).strip()
+    return re.sub(r"\s*\(?\d+:\d+\)?$", "", t)
 
 
 def norm(text):
@@ -182,14 +202,142 @@ def save_phrases():
 user_phrases = load_phrases()
 
 
+class GameList:
+    """What the game's radio can say, and every vehicle name, in the language the game is set to."""
+
+    def __init__(self, language, ui, units):
+        ui, units = ([row for row in csv.reader(io.StringIO(f.decode("utf-8-sig")), delimiter=";") if row]
+                     for f in (ui, units))
+        self.language = language if f"<{language}>" in ui[0] else "English"
+        SKIP = ("voice_message_altitude", "voice_message_target_placeholder")  # only parts of a phrase
+        self.phrases, self.targets, suffix = set(), set(), ""
+        for name, text in self.column(ui):
+            if name == "voice_message_air_suffix":
+                suffix = tidy(text)
+            elif not name.startswith("voice_message_") or "/" in name or name in SKIP:
+                continue
+            elif "%s" in text:  # "Attack %s!", or a player's name when a teamkill is forgiven
+                before, after = tidy(text).split("%s", 1)
+                self.targets.add((before, after, "teamkill" in name))
+            else:
+                self.phrases.add(tidy(text))
+        self.vehicles = {self.bare(text) for _, text in self.column(units)}
+        self.vehicles |= {self.bare(text) for name, text in self.column(ui) if name == "voice_message_target_placeholder"}
+        self.vehicles.discard("")
+        self.air = re.compile(r"\s*" + re.escape(suffix).replace("%d", r"\d+") + "$")  # "Air Alert! Azimuth 160, ..."
+
+    def column(self, rows):
+        at = rows[0].index(f"<{self.language}>")
+        return [(row[0], row[at]) for row in rows[1:] if len(row) > at and row[at].strip()]
+
+    @staticmethod
+    def bare(name):
+        return re.sub(r"^\W+", "", tidy(name))  # captured vehicles have a symbol in front
+
+    def has(self, text):
+        t = self.air.sub("", tidy(text))
+        if t in self.phrases:
+            return True
+        for before, after, player in self.targets:
+            if t.startswith(before) and t.endswith(after):
+                name = t[len(before):len(t) - len(after)].strip()
+                if name and (player or self.bare(name) in self.vehicles):
+                    return True
+        return False
+
+
+game_list = None  # a GameList, once the game has been seen
+game_list_key = None
+game_list_lock = threading.Lock()
+
+
+def unzstd(data, size):
+    try:
+        from compression import zstd  # Python 3.14 and newer
+        return zstd.decompress(data)
+    except ImportError:
+        pass
+    # Older Python: the library behind Windows 11's own tar can do it too.
+    lib = ctypes.CDLL(os.path.join(os.environ["SystemRoot"], "System32", "archiveint.dll"))
+    lib.archive_read_new.restype = ctypes.c_void_p
+    lib.archive_read_data.restype = ctypes.c_ssize_t
+    a, entry, out = ctypes.c_void_p(lib.archive_read_new()), ctypes.c_void_p(), ctypes.create_string_buffer(size)
+    try:
+        if (lib.archive_read_support_filter_zstd(a) or lib.archive_read_support_format_raw(a)
+                or lib.archive_read_open_memory(a, data, ctypes.c_size_t(len(data)))
+                or lib.archive_read_next_header(a, ctypes.byref(entry))):
+            raise OSError("Windows can't unpack this file")
+        if lib.archive_read_data(a, out, ctypes.c_size_t(size)) != size:
+            raise OSError("the file is incomplete")
+        return out.raw
+    finally:
+        lib.archive_read_free(a)
+
+
+def read_vromfs(path, wanted):
+    """Files from one of the game's .vromfs.bin archives, as a list in the order asked for."""
+    with open(path, "rb") as f:
+        d = f.read()
+    size, packed = struct.unpack("<II", d[8:16])
+    start = 16 + (struct.unpack("<H", d[16:18])[0] if d[:4] == b"VRFx" else 0)
+    if packed >> 26:  # compressed, with the first and last 16 bytes scrambled
+        packed &= 0x3FFFFFF
+        data = bytearray(d[start:start + packed])
+        key = struct.pack("<4I", 0xAA55AA55, 0xF00FF00F, 0xAA55AA55, 0x12481248)
+        end = (packed & 0x3FFFFFC) - 16
+        for at, k in ((0, key), (end, b"".join(key[i:i + 4] for i in (12, 8, 4, 0)))):
+            data[at:at + 16] = bytes(x ^ y for x, y in zip(data[at:at + 16], k))
+        d = unzstd(bytes(data), size)
+    else:
+        d = d[start:start + size]
+    names_at, count = struct.unpack("<II", d[:8])
+    data_at = struct.unpack("<I", d[16:20])[0]
+    found = {}
+    for i in range(count):
+        at = struct.unpack("<Q", d[names_at + 8 * i:names_at + 8 * i + 8])[0]
+        name = d[at:d.index(b"\0", at)].decode("utf-8", "replace").replace("\\", "/")
+        if name in wanted:
+            at, length = struct.unpack("<II", d[data_at + 16 * i:data_at + 16 * i + 8])
+            found[name] = d[at:at + length]
+    return [found[name] for name in wanted]
+
+
+def load_game_list(folder):
+    """Reads the list from the game's folder, unless this version and language was read before."""
+    global game_list, game_list_key
+    if not folder or not game_list_lock.acquire(blocking=False):
+        return
+    try:
+        path = os.path.join(folder, "lang.vromfs.bin")
+        with open(os.path.join(folder, "config.blk"), encoding="utf-8", errors="replace") as f:
+            m = re.search(r'^\s*language:t="(\w+)"', f.read(), re.MULTILINE)
+        language = m.group(1) if m else "English"
+        key = (path, os.path.getmtime(path), language)
+        if key == game_list_key:
+            return
+        game_list_key = key
+        game_list = GameList(language, *read_vromfs(path, ("lang/ui.csv", "lang/units.csv")))
+        log(f"Radio list from the game: {game_list.language}, {len(game_list.phrases)} phrases, "
+            f"{len(game_list.vehicles)} vehicle names")
+        commands.put(("recheck", None))
+    except Exception as e:
+        log(f"  (couldn't read the game's radio list, using the built-in English one: {e})")
+    finally:
+        game_list_lock.release()
+
+
 def is_radio(raw, text):
     # A colored [grid] tag like "<color=...> [d7]</color>" is only added by the game (pings, radio).
     if re.search(r"<color=[^>]*>" + GRID, raw, re.IGNORECASE):
         return True
     n = norm(text)
-    if n in user_phrases or RADIO_RE.match(n):
+    if n in user_phrases:
         return True
-    return bool(OFFICIAL_RE.match(re.sub(r"\s+", " ", re.sub(r"\[[^\]]*\]", " ", text)).strip()))
+    if game_list and game_list.has(text):
+        return True
+    if game_list and game_list.language != "English":
+        return False  # the radio is in the game's language, so English here was typed by a player
+    return bool(RADIO_RE.match(n) or OFFICIAL_RE.match(tidy(text)))
 
 
 # ---------------------------------------------------------------- translation
@@ -663,6 +811,49 @@ def force_foreground(root):
         pass
 
 
+# ---------------------------------------------------------------- updates
+
+def version_numbers(version):
+    return tuple(int(n) for n in re.findall(r"\d+", version))
+
+
+def github(url, timeout):
+    return urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "wt-chat-translator"}),
+                                  timeout=timeout)
+
+
+def find_update():
+    """(version, address, SHA-256) of the latest release, or None if this is the latest."""
+    with github(f"https://api.github.com/repos/{REPO}/releases/latest", 15) as r:
+        release = json.loads(r.read().decode("utf-8"))
+    version = release["tag_name"].lstrip("v")
+    if version_numbers(version) <= version_numbers(VERSION):
+        return None
+    for file in release["assets"]:
+        digest = file.get("digest") or ""
+        if file["name"] == f"wt-chat-translator-{version}.zip" and digest.startswith("sha256:"):
+            return version, file["browser_download_url"], digest[7:]
+    raise ValueError("the new release has no download yet")
+
+
+def install_update(version, url, sha256):
+    """Swaps in the new script. The old one stays next to it, as wt_chat_translator.py.old."""
+    if not url.startswith(f"https://github.com/{REPO}/releases/download/"):
+        raise ValueError("unexpected download address")
+    with github(url, 60) as r:
+        data = r.read()
+    if hashlib.sha256(data).hexdigest() != sha256:
+        raise ValueError("the download is damaged")
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        code = z.read(f"wt-chat-translator-{version}/wt_chat_translator.py")
+    compile(code, "wt_chat_translator.py", "exec")  # never swap in a script this Python can't run
+    me = os.path.abspath(__file__)
+    shutil.copyfile(me, me + ".old")
+    with open(me + ".new", "wb") as f:
+        f.write(code)
+    os.replace(me + ".new", me)
+
+
 # ---------------------------------------------------------------- window
 #
 # The window has two looks:
@@ -705,6 +896,113 @@ def owner(hwnd):
     name = ctypes.create_unicode_buffer(64)
     win.GetClassNameW(hwnd, name, 64)
     return "game" if name.value == GAME_CLASS else "other"
+
+
+def game_folder(hwnd):
+    """Where the game is installed: the folder above its program that has the language file."""
+    pid, size = wintypes.DWORD(), wintypes.DWORD(1024)
+    win.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    kernel32 = ctypes.WinDLL("kernel32")
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
+                                                    ctypes.POINTER(wintypes.DWORD)]
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    process = kernel32.OpenProcess(0x1000, False, pid.value)  # only allows asking for its name and path
+    if not process:
+        return None
+    path = ctypes.create_unicode_buffer(size.value)
+    ok = kernel32.QueryFullProcessImageNameW(process, 0, path, ctypes.byref(size))
+    kernel32.CloseHandle(process)
+    folder = os.path.dirname(path.value) if ok else ""
+    for folder in (folder, os.path.dirname(folder)):
+        if folder and os.path.exists(os.path.join(folder, "lang.vromfs.bin")):
+            return folder
+    return None
+
+
+# ---- the icon next to the clock
+
+TRAY_PNG = "iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAES0lEQVR42rWXX2hbVRzHv79zzr25abs0mboxBWGCLyrqUJxvbVGxa9UXSZ+EIcjwQZxD6YMvd3mcDnGIexGcID6sfRKZLfZhBhmIoO5B6zacjIm6P9oluWmae8895+dDkjZt2rRJ0x/cEHJyzvf353Pu+R3CGvN9Ft8CovzPj4Qe2sC+J3gYsLkc2Y3+Q9ksS+yw+T4LgJeDq39hAogBYPzD4oNgd5hZ38vG1MfFNiQtSEoWwrlpWee/Ppb6rVmTACYwMHQcsj8VnBRCvS4TycRORG/CSmzZnlksDryZzyEEA+T7LHI58KH3i2e9wcFsWCoywGZH8s+QiVSaqkFhthKkXxwGLAHA2HsLryQGM59Xg0JEgAMQUaM43L0e1T9W1mBmZu0NZtxqqfjGzDvpj0WtGuKI0daCIRviUVx7aBvi2gChBmgFOQIJGYexBfBaNjsladT/NyUG1CWh3H02DpkEkY6B+zICR59PItMvGlO3nul6xMGSxUdzVfxx28BVjd+ZSSiyxhRsGD2kluC6/TAKqM0SBFQixrOPuHjsfrXNoguMP+7ixLkKPIdgeFWKpGTlKpVYXWXLQNIl5C9FeHK/QrqPlmvZaQbKVcbcLxGSTm3dFvccsFpvsquAa7ctjn1Rbkpdm3rXQSMiEAHWMlY4YiQc2nANtcF2AagGUSe7ILYMY1cEBaGt+LoOEAENCN/aIoRcz1yoGZ/kq/j5mobnECxvHkCLA80QPtoFhBNPufj+d42kiwbXnTnQFYQMWACRBr78KYIrt166jiFcCxw3DcYGWNIMz6V1qe8phGuBaziXdLYu3hWEGwHHXBuzHZ4dKg6JEk53EDYDZ7s4tKwGKScZayYy7SBctQ23Adyaw8oq12gCQGMn71xQ3q6DuhowgSRR7RRzJNCcnVUMNIDb5EXTihdb5fYjjhbnK8HFA6Je0k+lIwUYBnWwE04t6qpe/zFcA67j6Jlj5TkCLD7L50Zi8n0W8w+DFq8XvkrsSh+qBgVLtSwDIEXrR8EAOu6amEFeKi3DoPSddVLPHVyAJnCtQ336gz+9uyhzmoQ8LN0kgQFdLbUUmNkyCUlOMtUFdCGsic8aWT0ye/TuEpippSsePVU+oCCescY8AGNehRAe2DbErXQ8YXUUgvgMmEKAASLerC+QUt2wNjp/7u30D/XFCETclGEm3wctXxwIGDtx5z9Szm42mhlspeNJgMpxFL48O5n+ptt7Qe44uOF0S4mzUyxv/QpK7g4yFNnLQqoMmyiWbp9i5gUTlV6amdx7Ieuze2uZla3Znvlpnp6eMC2N65oiE4h4/HQhYxdxlQQNSscTbO3fYVQan5vce3HIZ5XPUdyLTl2073RYO8mUYGOumkow0mvxtg4YHRsA9xi9dDkqL4zMvLvnypB/vqfiG5+GANh4/YCeCxZuHs7n9t/ITrGcnuiteFt7wf+rb/TUlcTKjXZn7H9rpGV5eUlUUwAAAABJRU5ErkJggg=="
+WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+win.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+win.DefWindowProcW.restype = ctypes.c_ssize_t
+win.CreateWindowExW.argtypes = [wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD] + [
+    ctypes.c_int] * 4 + [wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID]
+win.CreateWindowExW.restype = wintypes.HWND
+win.CreateIconFromResourceEx.argtypes = [ctypes.c_char_p, wintypes.DWORD, wintypes.BOOL, wintypes.DWORD,
+                                         ctypes.c_int, ctypes.c_int, wintypes.UINT]
+win.CreateIconFromResourceEx.restype = wintypes.HICON
+
+
+class WNDCLASS(ctypes.Structure):
+    _fields_ = [("style", wintypes.UINT), ("lpfnWndProc", WNDPROC), ("cbClsExtra", ctypes.c_int),
+                ("cbWndExtra", ctypes.c_int), ("hInstance", wintypes.HINSTANCE), ("hIcon", wintypes.HICON),
+                ("hCursor", wintypes.HANDLE), ("hbrBackground", wintypes.HBRUSH),
+                ("lpszMenuName", wintypes.LPCWSTR), ("lpszClassName", wintypes.LPCWSTR)]
+
+
+class NOTIFYICONDATA(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.DWORD), ("hWnd", wintypes.HWND), ("uID", wintypes.UINT),
+                ("uFlags", wintypes.UINT), ("uCallbackMessage", wintypes.UINT), ("hIcon", wintypes.HICON),
+                ("szTip", wintypes.WCHAR * 128), ("dwState", wintypes.DWORD), ("dwStateMask", wintypes.DWORD),
+                ("szInfo", wintypes.WCHAR * 256), ("uVersion", wintypes.UINT),
+                ("szInfoTitle", wintypes.WCHAR * 64), ("dwInfoFlags", wintypes.DWORD),
+                ("guidItem", ctypes.c_byte * 16), ("hBalloonIcon", wintypes.HICON)]
+
+
+class Tray:
+    """The icon. A click puts "tray" in the commands queue, a click on a notification "notification"."""
+    CLICKED = 0x8001
+
+    def __init__(self):
+        self.data = None
+        self.ready = threading.Event()
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def run(self):
+        self.restarted = win.RegisterWindowMessageW("TaskbarCreated")  # Explorer restarted: add the icon again
+        self.proc = WNDPROC(self.on_message)
+        cls = WNDCLASS(lpfnWndProc=self.proc, lpszClassName="WTChatTranslatorTray")
+        win.RegisterClassW(ctypes.byref(cls))
+        hwnd = win.CreateWindowExW(0, cls.lpszClassName, "WT Chat Translator", 0, 0, 0, 0, 0, None, None, None, None)
+        png = base64.b64decode(TRAY_PNG)
+        self.data = NOTIFYICONDATA(
+            cbSize=ctypes.sizeof(NOTIFYICONDATA), hWnd=hwnd, uID=1, uFlags=7, uCallbackMessage=self.CLICKED,
+            hIcon=win.CreateIconFromResourceEx(png, len(png), True, 0x30000, 32, 32, 0),
+            szTip="WT Chat Translator")
+        for _ in range(30):  # right after signing in, the taskbar may not be there yet
+            if self.send(0):
+                break
+            time.sleep(2)
+        self.ready.set()
+        msg = wintypes.MSG()
+        while win.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            win.DispatchMessageW(ctypes.byref(msg))
+
+    def on_message(self, hwnd, msg, wparam, lparam):
+        if msg == self.CLICKED:
+            if lparam in (0x0202, 0x0205):  # left or right button up
+                commands.put(("tray", None))
+            elif lparam == 0x0405:
+                commands.put(("notification", None))
+        elif msg == self.restarted and self.data:
+            self.send(0)
+        return win.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+    def send(self, action):  # 0 = add, 1 = change, 2 = remove
+        return ctypes.windll.shell32.Shell_NotifyIconW(action, ctypes.byref(self.data))
+
+    def tell(self, text):
+        """A Windows notification."""
+        if self.ready.is_set():
+            self.data.uFlags, self.data.dwInfoFlags = 7 | 0x10, 0x84  # with our icon, and not in quiet hours
+            self.data.szInfoTitle, self.data.szInfo = "WT Chat Translator", text[:255]
+            self.send(1)
+            self.data.uFlags = 7
+
+    def remove(self):
+        if self.data:
+            self.send(2)
 
 
 # Small flag pictures (21x14 PNG) for the chat and the language menu. Windows has no flag
@@ -763,6 +1061,11 @@ class App:
         self.opacity = tk.IntVar(value=cfg.get("opacity", 88))  # of the compact look
         self.idle_after = tk.IntVar(value=cfg.get("auto_hide_seconds", 15))  # 0 = never hide
         self.font_size = tk.IntVar(value=cfg.get("font_size", 10))
+        self.auto_update = tk.BooleanVar(value=cfg.get("check_updates", True))
+        self.startup = tk.BooleanVar()
+        self.newer = None          # (version, address, SHA-256) of an update
+        self.tell_update = False   # there's an update you haven't been told about
+        self.updating = self.restart = False
         self.hotkeys = {"toggle": cfg.setdefault("hotkey_toggle", "ctrl+shift+t"),
                         "reply": cfg.setdefault("hotkey_reply", "ctrl+shift+r")}
         # Position and size of the open panel; the compact look is worked out from it.
@@ -809,6 +1112,10 @@ class App:
         root.withdraw()
 
         threading.Thread(target=hotkey_thread, args=(self.hotkeys,), daemon=True).start()
+        self.tray = Tray()
+        if "--updated" in FLAGS:
+            root.after(3000, lambda: self.tray.tell(f"Updated to version {VERSION}."))
+        root.after(20000, self.daily_check)
         if not WAIT_FOR_GAME:
             self.open_panel()
         root.after(300, self.tick)
@@ -908,6 +1215,39 @@ class App:
 
     def settings_menu(self, event):
         m = self.new_menu()
+        self.add_settings(m)
+        m.add_separator()
+        m.add_command(label="Clear chat", command=self.clear_chat)
+        m.add_command(label="Quit translator", command=self.close)
+        m.tk_popup(event.x_root, event.y_root)
+
+    def tray_menu(self):
+        m = self.new_menu()
+        if self.newer:
+            m.add_command(label=f"Update to {self.newer[0]}", command=self.update_now)
+            m.add_separator()
+        if self.game_hwnd or game_up.is_set() or not WAIT_FOR_GAME:
+            m.add_command(label="Open chat", accelerator=self.hotkeys["reply"].title(), command=self.open_panel)
+        else:
+            self.add_info(m, "Waiting for War Thunder")
+        m.add_separator()
+        self.add_settings(m)
+        self.startup.set(os.path.exists(SHORTCUT))
+        m.add_checkbutton(label="Start with Windows", variable=self.startup, command=self.set_startup)
+        m.add_separator()
+        m.add_command(label="Check for updates", command=lambda: self.check_updates(asked=True))
+        m.add_checkbutton(label="Check for updates every day", variable=self.auto_update,
+                          command=self.setting_changed)
+        self.add_info(m, f"Version {VERSION}")
+        m.add_separator()
+        m.add_command(label="Quit translator", command=self.close)
+        m.tk_popup(*self.root.winfo_pointerxy())
+
+    def add_info(self, m, text):
+        """A line that does nothing. (Windows draws disabled ones blurry on a dark menu.)"""
+        m.add_command(label=text, foreground=DIM, activeforeground=DIM, activebackground=FIELD)
+
+    def add_settings(self, m):
         m.add_checkbutton(label="Hide radio messages", variable=self.hide_radio,
                           command=self.setting_changed)
         models = ((GEMINI_MODELS if GEMINI_KEY else [])
@@ -931,10 +1271,6 @@ class App:
             for name in sorted(muted):
                 sub.add_command(label=f"Unmute {name}", command=lambda name=name: self.mute(name, False))
             m.add_cascade(label="Muted players", menu=sub)
-        m.add_separator()
-        m.add_command(label="Clear chat", command=self.clear_chat)
-        m.add_command(label="Quit translator", command=self.close)
-        m.tk_popup(event.x_root, event.y_root)
 
     def lang_menu(self, event):
         m = self.new_menu()
@@ -1069,12 +1405,60 @@ class App:
         self.cfg.update(geometry=f"{w}x{h}+{x}+{y}", hide_radio=self.hide_radio.get(),
                         opacity=self.opacity.get(), reply_lang=self.reply_lang.get(),
                         model=self.model.get(), font_size=self.font_size.get(),
-                        auto_hide_seconds=self.idle_after.get(), muted=sorted(muted))
+                        auto_hide_seconds=self.idle_after.get(), muted=sorted(muted),
+                        check_updates=self.auto_update.get())
         save_settings(self.cfg)
 
     def close(self):
         self.save_now()
+        self.tray.remove()
         self.root.destroy()
+
+    # ---- starting with Windows, and updates
+
+    def set_startup(self):
+        def work():
+            try:
+                make_shortcut() if on else os.remove(SHORTCUT)
+            except Exception as e:
+                self.tray.tell(f"Couldn't change that: {e}")
+        on = self.startup.get()
+        threading.Thread(target=work, daemon=True).start()
+
+    def daily_check(self):
+        if self.auto_update.get():
+            self.check_updates()
+        self.root.after(24 * 3600 * 1000, self.daily_check)
+
+    def check_updates(self, asked=False):
+        def work():
+            try:
+                commands.put(("update_found", (find_update(), asked)))
+            except Exception as e:
+                log(f"  (couldn't check for updates: {e})")
+                if asked:
+                    self.tray.tell(f"Couldn't check for updates: {e}")
+        threading.Thread(target=work, daemon=True).start()
+
+    def update_found(self, newer, asked):
+        news = newer != self.newer
+        self.newer = newer
+        if asked and not newer:
+            self.tray.tell(f"You have the latest version, {VERSION}.")
+        elif newer and (asked or news):
+            self.tell_update = True
+
+    def update_now(self):
+        def work():
+            try:
+                install_update(*self.newer)
+                commands.put(("restart", None))
+            except Exception as e:
+                self.updating = False
+                self.tray.tell(f"The update didn't work, so nothing was changed: {e}")
+        if self.newer and not self.updating:
+            self.updating = True
+            threading.Thread(target=work, daemon=True).start()
 
     # ---- showing and hiding
 
@@ -1164,6 +1548,17 @@ class App:
             self.toggle()
         elif name == "reply":
             self.open_panel()
+        elif name == "recheck":
+            self.recheck()
+        elif name == "tray":
+            self.root.after(1, self.tray_menu)  # not from here: the chat stops while this function waits
+        elif name == "notification":
+            self.update_now()
+        elif name == "update_found":
+            self.update_found(*arg)
+        elif name == "restart":
+            self.restart = True
+            self.close()
 
     def say(self, text, color=DIM, seconds=8):
         """A line from the app itself: above the reply box, or under the messages in compact."""
@@ -1189,8 +1584,10 @@ class App:
 
     def update_visibility(self):
         hwnd = win.GetForegroundWindow()
-        self.front = owner(hwnd) or self.front  # no window: Windows is switching, wait
+        before, self.front = self.front, owner(hwnd) or self.front  # no window: Windows is switching, wait
         if self.front == "game" and hwnd:
+            if before != "game":  # the game was started, updated or set to another language, maybe
+                threading.Thread(target=lambda: load_game_list(game_folder(hwnd)), daemon=True).start()
             self.game_hwnd = hwnd
         elif self.game_hwnd and not win.IsWindow(self.game_hwnd):  # game closed
             self.game_hwnd, self.user_hidden = None, False
@@ -1239,12 +1636,18 @@ class App:
             self.update()
             delay = 100
         finally:
-            self.root.after(delay, self.tick)
+            if not self.restart:
+                self.root.after(delay, self.tick)
 
     def update(self):
         global fallback_note
         while not commands.empty():
             self.run_command(*commands.get())
+            if self.restart:
+                return
+        if self.tell_update and not game_up.is_set():  # not in the middle of a match
+            self.tell_update = False
+            self.tray.tell(f"Version {self.newer[0]} is out. Click here to update.")
         if fallback_note:
             if self.open and not self.note:
                 self.say(fallback_note, WARN)
@@ -1394,6 +1797,10 @@ class App:
     def mark(self, entry):
         user_phrases.add(norm(entry["msg"]))
         save_phrases()
+        self.recheck()
+
+    def recheck(self):
+        """Labels the radio messages that weren't recognized when they came in."""
         for e in self.entries:
             if not e["radio"] and is_radio(e["raw"], e["msg"]):
                 e["radio"], e["translated"], e["lang"] = True, "", ""
@@ -1584,24 +1991,31 @@ def lock_instance():
     return lambda: kernel32.CloseHandle(lock)
 
 
-def install():
+def make_shortcut():
+    """Starts the translator when you sign in to Windows."""
     pythonw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
     args = f'"{os.path.abspath(__file__)}" --wait' + (f" {TARGET}" if ARGS else "")
     ps = ("$s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:LNK);"
           "$s.TargetPath=$env:PYW;$s.Arguments=$env:ARGS;$s.WorkingDirectory=$env:DIR;$s.Save()")
     env = dict(os.environ, LNK=SHORTCUT, PYW=pythonw, ARGS=args, DIR=HERE)
-    subprocess.run(["powershell", "-NoProfile", "-Command", ps], env=env, check=True)
+    subprocess.run(["powershell", "-NoProfile", "-Command", ps], env=env, check=True,
+                   creationflags=subprocess.CREATE_NO_WINDOW)
+
+
+def install():
+    make_shortcut()
+    pythonw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
     subprocess.Popen([pythonw, os.path.abspath(__file__), "--wait"] + ARGS,
                      creationflags=subprocess.DETACHED_PROCESS)
     print("Installed. It now starts hidden with Windows and pops up when War Thunder runs.")
-    print("It's running in the background now too.")
+    print("It's running in the background now too: look for its icon next to the clock.")
     print(f"Shortcut: {SHORTCUT}")
 
 
 def uninstall():
     try:
         os.remove(SHORTCUT)
-        print("Removed from Windows startup. (To stop the current one: Quit in its menu.)")
+        print("Removed from Windows startup. (To stop the current one: Quit in the menu of its icon next to the clock.)")
     except FileNotFoundError:
         print("It wasn't installed.")
 
@@ -1620,14 +2034,17 @@ if __name__ == "__main__":
     unlock = lock_instance()
     if not unlock:
         if not WAIT_FOR_GAME:
-            win.MessageBoxW(None, "It's already running. It shows up while you're in War Thunder.",
+            win.MessageBoxW(None, "It's already running. Its icon is next to the clock, maybe under the ^ arrow.",
                             "WT Chat Translator", 0x40)
         sys.exit()
     install_crash_log()
     log(f"Translating with: {'Gemini (' + GEMINI_MODEL + ')' if GEMINI_KEY else 'free Google Translate'}")
     threading.Thread(target=poll, daemon=True).start()
     root = tk.Tk()
-    App(root)
+    app = App(root)
     root.mainloop()
     translators.shutdown(wait=False, cancel_futures=True)
     unlock()
+    if app.restart:
+        subprocess.Popen([sys.executable, os.path.abspath(__file__)] + [a for a in sys.argv[1:] if a != "--updated"]
+                         + ["--updated"], creationflags=subprocess.DETACHED_PROCESS)
