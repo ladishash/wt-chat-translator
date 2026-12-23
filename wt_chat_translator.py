@@ -112,7 +112,7 @@ def clean(text):
     return re.sub(r"<[^>]+>", "", text).strip()
 
 
-GRID = r"\s*\[[a-z]{1,2}\d{1,2}\]"
+GRID = r"\s*\[[a-z]{1,2}\d{1,2}(?:,[^\]]*)?\]"  # [d7], or from aircraft: [a21, alt. 100 m]
 
 # Built-in radio (quick chat) phrases. The game already shows these in your
 # language, so they're labeled RADIO and not translated.
@@ -136,6 +136,24 @@ RADIO_PATTERNS = [
     r"Artillery strike!?", r"Requesting artillery( (support|strike|fire))?!?",
 ]
 RADIO_RE = re.compile(r"^(?:" + "|".join(RADIO_PATTERNS) + r")$", re.IGNORECASE)
+
+# The rest of the game's own radio list ("voice_message_..." in lang.vromfs.bin, checked 2026-12-23).
+# Matched with the game's exact capitals, so "behind you!" typed by a player stays chat.
+TARGET_NAME = r"(?: [^\s!]+){1,6}!"  # vehicle names run up to 5 words
+OFFICIAL_RE = re.compile(r"^(?:" + "|".join([
+    r"(Attack|Destroy) (enemy|hostile) (base|troops)!", r"Defend!", r"Need cover!", r"Somebody, cover me!",
+    r"(Cover|Defend) the base!", r"Defend our base!", r"Provide air cover for our base!",
+    r"Guide on me!", r"Move after me!", r"On me!", r"Never!",
+    r"I'm sorry!", r"Excuse me!", r"I beg your pardon!", r"Gramercy!", r"Awesome!", r"Bravo!",
+    r"Leading for landing!", r"Getting down!", r"Check your six!", r"Behind you!", r"Look back!",
+    r"Returning to the (base|airfield)\.", r"Heading to the base\.",
+    r"UAV operator transmits target coordinates", r"Sending coordinates from a drone",
+    r"UAV operator noticed activity in the designated grid square",
+    r"Requesting a target for an air attack", r"Requesting aviation support",
+    r"Sorry for teamkill!", r"I accept apology for teamkill from .+",
+    r"(I'm attacking|Assaulting|Starting combat with|Engaging with|Eliminate|Someone, attack)" + TARGET_NAME,
+    r"(Attack|Destroy) my target!",
+]) + r")$")
 
 
 def norm(text):
@@ -165,11 +183,13 @@ user_phrases = load_phrases()
 
 
 def is_radio(raw, text):
-    # A colored [grid] tag like "<color=...> [d7]</color>" only comes from map pings.
+    # A colored [grid] tag like "<color=...> [d7]</color>" is only added by the game (pings, radio).
     if re.search(r"<color=[^>]*>" + GRID, raw, re.IGNORECASE):
         return True
     n = norm(text)
-    return n in user_phrases or bool(RADIO_RE.match(n))
+    if n in user_phrases or RADIO_RE.match(n):
+        return True
+    return bool(OFFICIAL_RE.match(re.sub(r"\s+", " ", re.sub(r"\[[^\]]*\]", " ", text)).strip()))
 
 
 # ---------------------------------------------------------------- translation
