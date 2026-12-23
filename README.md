@@ -24,19 +24,14 @@ You need Windows 10 or 11 and [Python](https://www.python.org/downloads/) 3.9 or
 It now starts hidden with Windows and shows up when you're in War Thunder. Its icon is next to the clock, maybe under the **^** arrow: click it for the settings. Set the game to borderless or windowed mode, because overlays can't be drawn over exclusive fullscreen.
 
 - **Try it without installing:** `python wt_chat_translator.py`
-- **Translate into another language than English:** add its code, for example `python wt_chat_translator.py --install id`
+- **Translate into another language than English:** pick it in the menu of the icon under "Translate into".
 - **Uninstall:** run `python wt_chat_translator.py --uninstall`, choose "Quit translator" in the menu of the icon next to the clock, then delete the folder.
 
 ### Better translations (optional)
 
-Without a key it uses Google Translate. An AI model understands slang, typos and Russian typed in Latin letters much better. Get a key from [Groq](https://console.groq.com/keys) (fastest, highly recommend this over Gemini) or [Google Gemini](https://aistudio.google.com/apikey), save it, and restart the translator:
+Without a key it uses Google Translate. An AI model understands slang, typos and Russian typed in Latin letters much better. Get a key from [Groq](https://console.groq.com/keys) (fastest, highly recommend this over Gemini) or [Google Gemini](https://aistudio.google.com/apikey), then click the icon next to the clock, choose "AI key..." and paste it there. It works right away.
 
-```
-setx GROQ_API_KEY "your key"
-setx GEMINI_API_KEY "your key"
-```
-
-One of the two is enough. Pick the model in the menu under "Translator".
+One of the two is enough. Pick the model in the menu under "Translator". The key is saved in your Windows account's environment variables (`GROQ_API_KEY` or `GEMINI_API_KEY`), the same place `setx` uses.
 
 ## Use
 
@@ -55,10 +50,10 @@ In the panel:
 
 - **Reply in someone's language:** click their message. The flag next to the reply box shows the language your reply will be in.
 - **More:** right-click a message to copy it, mute the player or mark it as a radio message.
-- **Settings:** the "⋯" button has the translator, opacity, text size and when to hide.
+- **Settings:** the "⋯" button has the translator, language, opacity, text size, when to hide, AI key and hotkeys.
 - **Move and resize:** drag the chat or the bottom-right corner. Ctrl+mouse wheel changes the text size.
 
-Once installed, the two hotkeys only work while you're in the game, so your browser keeps them the rest of the time. You can change them in `settings.json` (`hotkey_reply` and `hotkey_toggle`), then restart the translator.
+Once installed, the two hotkeys only work while you're in the game, so your browser keeps them the rest of the time. To change them, choose "Hotkeys..." in the settings and press the keys you want.
 
 ### The icon next to the clock
 

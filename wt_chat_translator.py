@@ -16,7 +16,7 @@ Ctrl+Shift+R opens the full window: the whole chat, the reply box and the settin
 "⋯" button). Type your message and press Enter: it's translated and copied, and you're back
 in the game to paste it (Enter, Ctrl+V, Enter). Esc or a click on the game closes it too.
 Ctrl+Shift+T hides the chat, or brings back the last messages. Both keys only work while
-you're in the game; change them in settings.json (hotkey_reply, hotkey_toggle).
+you're in the game; change them in the settings.
 
 In the open window: click a message to reply in its language (the flag next to the reply box
 shows which language you'll reply in). Drag the chat to move it, drag the corner to resize
@@ -43,6 +43,7 @@ import sys
 import threading
 import time
 import tkinter as tk
+import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
@@ -50,7 +51,7 @@ from concurrent.futures import ThreadPoolExecutor
 from ctypes import wintypes
 from tkinter import font as tkfont
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 REPO = "ladishash/wt-chat-translator"  # where updates come from
 
 # 127.0.0.1, not "localhost": Windows tries localhost over IPv6 first, the game only
@@ -358,6 +359,35 @@ def get_key(name):
     return key
 
 
+ENVIRONMENT = "Environment"  # where Windows keeps the settings made with setx
+
+
+def save_key(name, key):
+    """Saves a key for this Windows account, like setx does. An empty one is removed."""
+    import winreg
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, ENVIRONMENT) as k:
+        if key:
+            winreg.SetValueEx(k, name, 0, winreg.REG_SZ, key)
+        else:
+            try:
+                winreg.DeleteValue(k, name)
+            except FileNotFoundError:
+                pass
+    os.environ[name] = key  # for this program, also after it restarts itself
+    # Tell Windows, so programs started from now on get it too.
+    ctypes.windll.user32.SendMessageTimeoutW(0xFFFF, 0x1A, None, "Environment", 2, 1000, None)
+
+
+def check_key(name, key):
+    """Asks the service if it accepts this key, without translating anything."""
+    url, header = {"GROQ_API_KEY": ("https://api.groq.com/openai/v1/models", {"Authorization": f"Bearer {key}"}),
+                   "GEMINI_API_KEY": ("https://generativelanguage.googleapis.com/v1beta/models",
+                                      {"x-goog-api-key": key})}[name]
+    headers = {"User-Agent": "wt-chat-translator", **header}
+    with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=10) as answer:
+        answer.read(1)
+
+
 GEMINI_KEY = get_key("GEMINI_API_KEY")
 GROQ_KEY = get_key("GROQ_API_KEY")
 # Shown in the dropdown as "groq/<model>" when GROQ_API_KEY is set.
@@ -472,8 +502,9 @@ def short_error(e):
     return f"error {code}" if code else type(e).__name__
 
 
-def translate(text, target=TARGET, reply=False):
+def translate(text, target=None, reply=False):
     global fallback_note
+    target = target or TARGET
     model = GEMINI_MODEL
     key = (text, target, reply, model)
     if key in cache:
@@ -751,6 +782,26 @@ def parse_hotkey(text):
         else:
             return None
     return (mods, vk) if vk else None
+
+
+def hotkey_text(vk):
+    """The keys held down right now plus this one, as 'ctrl+shift+t'. None if it can't be a hotkey."""
+    keys = {code: name for name, code in NAMED_KEYS.items()}
+    keys.update({0x6F + n: f"f{n}" for n in range(1, 25)})
+    key = keys.get(vk) or (chr(vk).lower() if chr(vk).isalnum() and vk < 0x5B else None)
+    held = [name for name, code in (("ctrl", 0x11), ("alt", 0x12), ("shift", 0x10))
+            if ctypes.windll.user32.GetKeyState(code) & 0x8000]
+    if not key or not (held or 0x70 <= vk <= 0x87):  # a letter alone would stop working everywhere
+        return None
+    return "+".join(held + [key])
+
+
+def hotkey_free(text):
+    user32 = ctypes.windll.user32
+    if not user32.RegisterHotKey(None, 99, *parse_hotkey(text)):
+        return False
+    user32.UnregisterHotKey(None, 99)
+    return True
 
 
 def hotkey_thread(combos):
@@ -1049,7 +1100,7 @@ FLAG_PNG = {
 
 class App:
     def __init__(self, root):
-        global GEMINI_MODEL
+        global GEMINI_MODEL, TARGET
         self.root = root
         self.entries = []
         cfg = self.cfg = load_settings()
@@ -1063,6 +1114,10 @@ class App:
         self.font_size = tk.IntVar(value=cfg.get("font_size", 10))
         self.auto_update = tk.BooleanVar(value=cfg.get("check_updates", True))
         self.startup = tk.BooleanVar()
+        if (WAIT_FOR_GAME or not ARGS) and cfg.get("translate_to"):  # picked in the menu
+            TARGET = str(cfg["translate_to"])
+        self.target = tk.StringVar(value=TARGET)
+        self.asking = None         # the open settings window, if any
         self.newer = None          # (version, address, SHA-256) of an update
         self.tell_update = False   # there's an update you haven't been told about
         self.updating = self.restart = False
@@ -1098,6 +1153,7 @@ class App:
         root.overrideredirect(True)  # no Windows title bar
         root.attributes("-topmost", True)
         root.attributes("-alpha", 0)
+        self.icon = tk.PhotoImage(data=TRAY_PNG)
         self.flags = {lang: tk.PhotoImage(data=png) for lang, png in FLAG_PNG.items()}
         self.build_chat()
         self.build_reply_row()
@@ -1241,6 +1297,7 @@ class App:
         self.add_info(m, f"Version {VERSION}")
         m.add_separator()
         m.add_command(label="Quit translator", command=self.close)
+        force_foreground(self.root)  # otherwise a click somewhere else doesn't close the menu
         m.tk_popup(*self.root.winfo_pointerxy())
 
     def add_info(self, m, text):
@@ -1257,6 +1314,8 @@ class App:
             self.choices(m, "Translator", self.model,
                          [(x, x.split("/")[-1] + (" (Groq)" if x.startswith("groq/") else ""))
                           for x in names], self.set_model)
+        languages = {self.target.get(): self.target.get(), **REPLY_LANGS}
+        self.choices(m, "Translate into", self.target, sorted(languages.items(), key=lambda x: x[1]), self.set_target)
         self.choices(m, "Opacity while playing", self.opacity,
                      [(v, f"{v}%") for v in sorted({40, 55, 70, 85, 100, self.opacity.get()})],
                      self.setting_changed)
@@ -1271,6 +1330,8 @@ class App:
             for name in sorted(muted):
                 sub.add_command(label=f"Unmute {name}", command=lambda name=name: self.mute(name, False))
             m.add_cascade(label="Muted players", menu=sub)
+        m.add_command(label="AI key...", command=self.ask_keys)
+        m.add_command(label="Hotkeys...", command=self.ask_hotkeys)
 
     def lang_menu(self, event):
         m = self.new_menu()
@@ -1302,6 +1363,130 @@ class App:
         GEMINI_MODEL = self.model.get()
         log(f"Switched to {GEMINI_MODEL}")
         self.save_soon()
+
+    def set_target(self):
+        """New messages are translated into this language from now on."""
+        global TARGET
+        TARGET = self.cfg["translate_to"] = self.target.get()
+        self.save_soon()
+
+    # ---- settings windows
+
+    def ask(self, title, text, rows, save):
+        """A small window with a text field for each (label, value, options) in rows. The Save button
+        calls save with what's in them: it returns what's wrong, or None if the window can close."""
+        if self.asking:
+            self.asking.destroy()
+        d = self.asking = tk.Toplevel(self.root, bg=BG, padx=16, pady=14)
+        d.withdraw()
+        d.title(title)
+        d.iconphoto(False, self.icon)
+        d.resizable(False, False)
+        d.attributes("-topmost", True)
+        d.bind("<Escape>", lambda e: d.destroy())
+        d.bind("<Destroy>", lambda e: self.asked(d) if e.widget is d else None)
+        look = {"bg": BG, "fg": FG, "font": ("Segoe UI", 10), "anchor": "w", "justify": "left"}
+        tk.Label(d, text=text, wraplength=400, **look).grid(columnspan=2, sticky="w", pady=(0, 10))
+        fields = []
+        for label, value, options in rows:
+            tk.Label(d, text=label, **look).grid(column=0, sticky="w", padx=(0, 12), pady=3)
+            e = tk.Entry(d, width=34, bg=FIELD, fg=FG, bd=0, insertbackground=FG, font=("Segoe UI", 10),
+                         highlightthickness=1, highlightbackground=FIELD, highlightcolor=ALLY, **options)
+            e.insert(0, value)
+            e.grid(row=len(fields) + 1, column=1, ipady=4, pady=3)
+            fields.append(e)
+        wrong = tk.Label(d, wraplength=400, **{**look, "fg": WARN})
+        wrong.grid(columnspan=2, sticky="w", pady=(6, 0))
+
+        def done(event=None):
+            problem = save(*(e.get().strip() for e in fields))
+            wrong.configure(text=problem or "")
+            if not problem:
+                d.destroy()
+        buttons = tk.Frame(d, bg=BG)
+        buttons.grid(columnspan=2, sticky="e", pady=(8, 0))
+        for label, action, color in (("Cancel", d.destroy, FIELD), ("Save", done, "#34506e")):
+            tk.Button(buttons, text=label, command=action, bg=color, fg=FG, activebackground=color, activeforeground=FG,
+                      bd=0, padx=16, pady=4, font=("Segoe UI", 10)).pack(side="left", padx=(8, 0))
+        d.bind("<Return>", done)
+        d.update_idletasks()
+        w, h = d.winfo_reqwidth(), d.winfo_reqheight()
+        d.geometry(f"+{(d.winfo_screenwidth() - w) // 2}+{(d.winfo_screenheight() - h) // 3}")
+        d.deiconify()
+        d.update_idletasks()
+        force_foreground(d)
+        fields[0].focus_force()
+        return fields
+
+    def asked(self, window):
+        if self.asking is window:
+            self.asking = None
+
+    def ask_keys(self):
+        hidden = {"show": "\u2022"}
+        self.ask("AI key", "An AI model translates slang and typos much better than Google Translate. One key is "
+                 "enough, and both sites have a free one:\n\nGroq (fastest): console.groq.com/keys\n"
+                 "Gemini: aistudio.google.com/apikey\n\nPaste it here with Ctrl+V. Empty a field to remove the key.",
+                 [("Groq", GROQ_KEY, hidden), ("Gemini", GEMINI_KEY, hidden)], self.save_keys)
+
+    def save_keys(self, groq, gemini):
+        global GROQ_KEY, GEMINI_KEY, GEMINI_MODEL
+        if re.search(r"\s|[^\x21-\x7e]", groq + gemini):
+            return "A key has no spaces or special characters. Copy it again."
+        if groq.startswith("AIza") or gemini.startswith("gsk_"):
+            return "These look swapped: a key that starts with gsk_ is for Groq, and AIza is for Gemini."
+        changed = [(name, service, key) for name, service, key, old in (
+            ("GROQ_API_KEY", "Groq", groq, GROQ_KEY), ("GEMINI_API_KEY", "Gemini", gemini, GEMINI_KEY)) if key != old]
+        GROQ_KEY, GEMINI_KEY = groq, gemini
+        GEMINI_MODEL = usable_model(GEMINI_MODEL)
+        self.model.set(GEMINI_MODEL)
+        self.save_soon()
+
+        def work():
+            for name, service, key in changed:
+                try:
+                    save_key(name, key)
+                except OSError as e:
+                    self.tray.tell(f"Couldn't save the {service} key: {e}")
+                    continue
+                try:
+                    if key:
+                        check_key(name, key)
+                    self.tray.tell(f"The {service} key works." if key else f"The {service} key is removed.")
+                except urllib.error.HTTPError as e:
+                    self.tray.tell(f"{service} doesn't accept this key (error {e.code}). Copy it again.")
+                except Exception as e:
+                    self.tray.tell(f"The {service} key is saved, but couldn't be checked: {e}")
+        threading.Thread(target=work, daemon=True).start()
+
+    def ask_hotkeys(self):
+        fields = self.ask("Hotkeys", "Click a field and press the keys you want. They only work while you're in the game.",
+                          [("Open the chat", self.hotkeys["reply"], {}), ("Hide or show the chat", self.hotkeys["toggle"], {})],
+                          self.save_hotkeys)
+
+        def pressed(event):
+            if event.keysym in ("Tab", "Return", "Escape") and not event.state & 4:
+                return None  # these work as usual in a window
+            keys = hotkey_text(event.keycode)
+            if keys:
+                event.widget.delete(0, "end")
+                event.widget.insert(0, keys)
+            return "break"
+        for field in fields:
+            field.bind("<KeyPress>", pressed)
+
+    def save_hotkeys(self, reply, toggle):
+        if reply == toggle:
+            return "Pick two different hotkeys."
+        for keys in (reply, toggle):
+            if not parse_hotkey(keys):
+                return "Press the keys for both hotkeys."
+            if not hotkey_free(keys):
+                return f"{keys.title()} is taken by another app. Pick something else."
+        self.hotkeys.update(reply=reply, toggle=toggle)
+        self.cfg.update(hotkey_reply=reply, hotkey_toggle=toggle)
+        save_settings(self.cfg)  # now, because save_now takes the hotkeys from the file
+        return None
 
     def menu(self, event):
         idx = self.text.index(f"@{event.x},{event.y}")
@@ -1543,7 +1728,7 @@ class App:
 
     def run_command(self, name, arg):
         if name == "hotkey_failed":
-            self.say(f"{arg} is taken by another app. Change it in settings.json.", WARN, 15)
+            self.say(f"{arg} is taken by another app. Pick another one under Hotkeys in the settings.", WARN, 15)
         elif name == "toggle":
             self.toggle()
         elif name == "reply":
@@ -1605,7 +1790,7 @@ class App:
             if self.open and not allowed:
                 self.close_panel()  # the game was closed
         # Hotkeys are only claimed while you play, so the browser keeps Ctrl+Shift+T.
-        (hotkeys_on.set if playing else hotkeys_on.clear)()
+        (hotkeys_on.set if playing and not self.asking else hotkeys_on.clear)()
         if self.front == "game" and not self.greeted and not self.open:
             self.greeted = True
             self.say(f"Chat translator is on. {self.hotkeys['reply'].title()} opens it.")
@@ -2004,6 +2189,8 @@ def make_shortcut():
 
 def install():
     make_shortcut()
+    if ARGS:  # also when another language was picked in the menu before
+        save_settings({**load_settings(), "translate_to": TARGET})
     pythonw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
     subprocess.Popen([pythonw, os.path.abspath(__file__), "--wait"] + ARGS,
                      creationflags=subprocess.DETACHED_PROCESS)
