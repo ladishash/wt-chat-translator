@@ -21,11 +21,13 @@ You need Windows 10 or 11 and [Python](https://www.python.org/downloads/) 3.9 or
    python wt_chat_translator.py --install
    ```
 
-It now starts hidden with Windows and shows up when you're in War Thunder. Its icon is next to the clock, maybe under the **^** arrow: click it for the settings. Set the game to borderless or windowed mode, because overlays can't be drawn over exclusive fullscreen.
+The translator now starts hidden with Windows and shows up when you're in War Thunder. For the settings, click its icon next to the clock (it may be under the **^** arrow). Set the game to borderless or windowed mode, because overlays can't be drawn over exclusive fullscreen.
 
-- **Try it without installing:** `python wt_chat_translator.py`
-- **Translate into another language than English:** pick it in the menu of the icon under "Translate into".
-- **Uninstall:** run `python wt_chat_translator.py --uninstall`, choose "Quit translator" in the menu of the icon next to the clock, then delete the folder.
+To try it without installing, run `python wt_chat_translator.py`.
+
+Chat is translated into English unless you pick another language under "Translate into" in the icon's menu.
+
+To uninstall, run `python wt_chat_translator.py --uninstall`, choose "Quit translator" in the icon's menu, then delete the folder.
 
 ### Better translations (optional)
 
@@ -48,18 +50,18 @@ To send the reply, paste it into the game chat: Enter, Ctrl+V, Enter.
 
 In the panel:
 
-- **Reply in someone's language:** click their message. The flag next to the reply box shows the language your reply will be in.
-- **More:** right-click a message to copy it, mute the player or mark it as a radio message.
-- **Settings:** the "⋯" button has the translator, language, opacity, text size, when to hide, AI key and hotkeys.
-- **Move and resize:** drag the chat or the bottom-right corner. Ctrl+mouse wheel changes the text size.
+- To reply in someone's language, click their message. The flag next to the reply box shows the language your reply will be in.
+- Right-click a message to copy it, mute the player or mark it as a radio message.
+- The "⋯" button opens the settings: translator, language, opacity, text size, when to hide, AI key and hotkeys.
+- Drag the chat to move it, or drag its bottom-right corner to resize it. Ctrl+mouse wheel changes the text size.
 
 Once installed, the two hotkeys only work while you're in the game, so your browser keeps them the rest of the time. To change them, choose "Hotkeys..." in the settings and press the keys you want.
 
 ### The icon next to the clock
 
-Click it for all the settings, also while the game is closed, and to open the chat, start the translator with Windows or quit it.
+Click it to change any setting, even while the game is closed. You can also open the chat from there, choose whether the translator starts with Windows, or quit it.
 
-It also looks for a new version once a day. When there is one, you get a notification (never while the game is running): click it, or choose "Update to ..." in the menu, and the translator updates and restarts itself. Your settings are kept, and the old script stays next to the new one as `wt_chat_translator.py.old`. Nothing is installed without your click. To turn the daily check off, untick "Check for updates every day".
+The translator looks for a new version once a day. If there is one, you get a notification (never while the game is running). Click it, or choose "Update to ..." in the menu, and the translator updates and restarts itself. Your settings are kept, and the old script stays next to the new one as `wt_chat_translator.py.old`. Nothing is installed until you click. To turn the daily check off, untick "Check for updates every day".
 
 ## Privacy
 
@@ -71,7 +73,7 @@ The app saves its files next to the script: `settings.json`, `radio_phrases.txt`
 
 - Radio messages are recognized in every language of the game. This needs an up-to-date Windows 11, or Python 3.14 or newer. Otherwise the app only knows the English ones, and you can right-click a radio message and choose "Mark as radio".
 - If a player types exactly what the radio says, like "Follow me!", it counts as radio.
-- It can't paste into the game for you. Sending key presses to the game could be mistaken for cheating.
+- It can't paste into the game for you, because sending key presses to the game could be mistaken for cheating.
 
 ## License
 
